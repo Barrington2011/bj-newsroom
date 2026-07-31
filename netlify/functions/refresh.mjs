@@ -12,7 +12,6 @@ const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: "@_
 
 const BIGPHARMA = /\b(pfizer|roche|genentech|novartis|merck|msd|gsk|glaxo|sanofi|astrazeneca|johnson\s*&\s*johnson|j&j|janssen|bristol[\s-]*myers|bms|eli\s*lilly|lilly|abbvie|amgen|gilead|bayer|boehringer|takeda|novo\s*nordisk|biogen|regeneron|vertex|teva|viatris|astellas|daiichi|otsuka|csl|ucb|servier|moderna)\b/i;
 
-// Same section definitions as the screen. Order = Biotech -> News/Sport -> Pharma.
 const SECTIONS = [
   { id: "biotech", about: true,  dedupeBig: true,
     feeds: [{ url: "https://www.fiercebiotech.com/rss/xml", kind: "life" }] },
@@ -26,6 +25,11 @@ const SECTIONS = [
     feeds: [{ url: "https://www.fiercepharma.com/rss/xml", kind: "life" }] }
 ];
 
+const BROWSER_HEADERS = {
+  "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+  "accept": "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8"
+};
+
 function biggerBBC(u) {
   if (!u) return u;
   if (/ichef\.bbci\.co\.uk/.test(u)) {
@@ -36,26 +40,69 @@ function biggerBBC(u) {
 }
 function isBig(t) { return BIGPHARMA.test((t.title || "") + " " + (t.desc || "")); }
 
+// Fetch feed XML directly (with a browser-like UA); if the publisher blocks the
+// server (Fierce does), fall back through a couple of public read proxies.
+async function fetchXml(url) {
+  const attempts = [
+    url,
+    `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`,
+    `https://corsproxy.io/?url=${encodeURIComponent(url)}`,
+    `https://api.codetabs.com/v1/proxy/?quest=${encodeURIComponent(url)}`
+  ];
+  for (const u of attempts) {
+    try {
+      const res = await fetch(u, { headers: BROWSER_HEADERS });
+      if (!res.ok) continue;
+      const xml = await res.text();
+      if (xml && /<(item|entry)[\s>]/i.test(xml)) return xml;   // looks like a real feed
+    } catch (e) { /* try next */ }
+  }
+  return null;
+}
+
+function textOf(v) {
+  if (v == null) return "";
+  if (typeof v === "object") return (v["#text"] || "").toString();
+  return v.toString();
+}
+
 async function fetchFeed(url, kind) {
-  const res = await fetch(url, { headers: { "user-agent": "Mozilla/5.0 BJNewsroom" } });
-  const xml = await res.text();
+  const xml = await fetchXml(url);
+  if (!xml) return [];
   const doc = parser.parse(xml);
-  let items = doc?.rss?.channel?.item || [];
+  let items = doc?.rss?.channel?.item;
+  let atom = false;
+  if (!items) { items = doc?.feed?.entry; atom = true; }   // Atom fallback
+  if (!items) return [];
   if (!Array.isArray(items)) items = [items];
+
   const host = new URL(url).host.replace("www.", "");
   const src = host.includes("bbc")
     ? (kind === "sport" ? "BBC Sport" : "BBC News")
     : host.split(".")[0].replace(/^./, c => c.toUpperCase());
+
   return items.map(it => {
+    let link = "";
+    if (atom) {
+      const l = it.link;
+      if (Array.isArray(l)) link = (l.find(x => x["@_rel"] === "alternate") || l[0])?.["@_href"] || "";
+      else link = l?.["@_href"] || textOf(l);
+    } else {
+      link = textOf(it.link) || textOf(it.guid);
+    }
     let img = null;
     const mt = it["media:thumbnail"] || it["media:content"];
     if (mt) img = (Array.isArray(mt) ? mt[mt.length - 1] : mt)["@_url"] || null;
     if (!img && it.enclosure && /image/.test(it.enclosure["@_type"] || "")) img = it.enclosure["@_url"];
+
+    const rawDate = it.pubDate || it.published || it.updated || it["dc:date"];
+    const rawDesc = it.description || it.summary || it["content:encoded"] || it.content || "";
+
     return {
-      title: (it.title || "").toString().trim(),
-      desc: (it.description || "").toString().replace(/<[^>]*>/g, "").trim(),
-      date: it.pubDate ? new Date(it.pubDate).toISOString() : new Date().toISOString(),
-      link: (it.link || it.guid || "").toString(),
+      title: textOf(it.title).trim(),
+      desc: textOf(rawDesc).replace(/<[^>]*>/g, "").trim(),
+      date: rawDate ? new Date(rawDate).toISOString() : new Date().toISOString(),
+      link: link,
       source: src, kind, image: biggerBBC(img)
     };
   }).filter(x => x.title);
@@ -97,7 +144,6 @@ No markdown, no commentary.`;
 async function buildSection(section, cache) {
   let all = [];
   if (section.balance) {
-    // balanced: take top N per KIND (news = world+top merged & deduped), then interleave
     const byKind = {}, order = [];
     for (const f of section.feeds) {
       const it = await fetchFeed(f.url, f.kind);
@@ -117,7 +163,7 @@ async function buildSection(section, cache) {
     all.sort((a, b) => new Date(b.date) - new Date(a.date));
     if (section.dedupeBig) {
       const small = all.filter(x => !isBig(x)), big = all.filter(x => isBig(x));
-      all = small.length >= 4 ? small : small.concat(big);   // favour small/mid-cap biotech
+      all = small.length >= 4 ? small : small.concat(big);
     }
     all = all.slice(0, 6);
   }
@@ -148,8 +194,7 @@ export default async function handler() {
     catch (e) { out.sections.push({ id: section.id, items: [] }); }
   }
   await store.setJSON("rundown", out);
-  return new Response(JSON.stringify({ ok: true, at: out.generatedAt }), { headers: { "content-type": "application/json" } });
+  return new Response(JSON.stringify({ ok: true, at: out.generatedAt, counts: out.sections.map(s => ({ id: s.id, n: s.items.length })) }), { headers: { "content-type": "application/json" } });
 }
 
-// Run every 5 minutes.
 export const config = { schedule: "*/5 * * * *" };
